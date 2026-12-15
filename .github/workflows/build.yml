@@ -1,0 +1,42 @@
+
+name: Build Krillion Zen
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Build Docker image
+        run: |
+          sed -i 's/install -y curl/install -y curl wget/' Dockerfile
+          docker build -t krillion-zen:latest .
+
+      - name: Verify dependencies
+        run: |
+          docker run --rm krillion-zen:latest node --version
+          docker run --rm krillion-zen:latest node -e "require('express'); require('sqlite3'); console.log('Dependencies OK')"
+
+      - name: Export Docker image
+        run: |
+          mkdir -p dist
+          docker save krillion-zen:latest | gzip > dist/krillion-zen.tar.gz
+
+      - name: Upload build
+        uses: actions/upload-artifact@v6
+        with:
+          name: Krillion-Zen
+          path: dist/krillion-zen.tar.gz
+          compression-level: 0
+          retention-days: 14
