@@ -1,0 +1,154 @@
+name: Build Krillion Zen for Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows.yml'
+      - '*.js'
+      - 'package*.json'
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          architecture: x64
+      - name: Install Windows dependencies
+        shell: pwsh
+        run: |
+          npm ci --omit=dev
+          if ($LASTEXITCODE -ne 0) { throw 'npm ci failed' }
+          node -e "require('express'); const db = new (require('sqlite3').Database)(':memory:'); db.close();"
+          if ($LASTEXITCODE -ne 0) { throw 'SQLite test failed' }
+          New-Item -ItemType Directory -Force dist/runtime, dist/tools | Out-Null
+          Copy-Item (Get-Command node.exe).Source dist/runtime/node.exe
+          Copy-Item server.js,apply_mods.js,local-auth.js,package.json,package-lock.json,README.md,LICENSE -Destination dist
+          Copy-Item node_modules -Destination dist -Recurse
+          $server = Get-Content dist/server.js -Raw
+          $server = $server.Replace('app.listen(PORT, () => {', "app.listen(PORT, '127.0.0.1', () => {")
+          Set-Content dist/server.js $server -Encoding utf8
+          $nodeLicense = Join-Path (Split-Path (Get-Command node.exe).Source) 'LICENSE'
+          if (Test-Path $nodeLicense) { Copy-Item $nodeLicense dist/runtime/LICENSE }
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-wget
+            mingw-w64-ucrt-x86_64-ca-certificates
+      - name: Bundle native wget and dependencies
+        shell: msys2 {0}
+        run: |
+          cp /ucrt64/bin/wget.exe dist/tools/
+          cp /ucrt64/bin/*.dll dist/tools/
+          cert=$(find /ucrt64 /etc -name ca-bundle.crt -print -quit)
+          test -n "$cert"
+          cp -L "$cert" dist/tools/ca-bundle.crt
+          if [ -d /ucrt64/share/licenses ]; then cp -r /ucrt64/share/licenses dist/tools/licenses; fi
+          pacman -Q > dist/tools/package-versions.txt
+      - name: Generate Windows launchers
+        shell: pwsh
+        run: |
+          @'
+          @echo off
+          cd /d "%~dp0"
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0Setup.ps1"
+          if errorlevel 1 (
+            echo Setup failed. See the messages above.
+            pause
+            exit /b 1
+          )
+          echo Setup complete. Run Start.bat to play.
+          pause
+          '@ | Set-Content dist/Setup.bat -Encoding ascii
+          @'
+          @echo off
+          cd /d "%~dp0"
+          if not exist "krillion-mirror\krillion.io\index.html" (
+            echo Run Setup.bat first.
+            pause
+            exit /b 1
+          )
+          echo Open http://localhost:3030 in your browser.
+          echo Press Ctrl+C to stop the server.
+          runtime\node.exe server.js
+          pause
+          '@ | Set-Content dist/Start.bat -Encoding ascii
+          @'
+          $ErrorActionPreference = 'Stop'
+          Set-Location $PSScriptRoot
+          $wget = Join-Path $PSScriptRoot 'tools\wget.exe'
+          $cert = Join-Path $PSScriptRoot 'tools\ca-bundle.crt'
+          $node = Join-Path $PSScriptRoot 'runtime\node.exe'
+          $curl = (Get-Command curl.exe -ErrorAction Stop).Source
+          $mirror = Join-Path $PSScriptRoot 'krillion-mirror'
+          New-Item -ItemType Directory -Force $mirror | Out-Null
+          Push-Location $mirror
+          try {
+            & $wget --ca-certificate="$cert" --restrict-file-names=windows --timeout=30 --tries=2 -mpE https://krillion.io
+            if ($LASTEXITCODE -ne 0) { Write-Warning "wget reported errors; checking required files." }
+          } finally { Pop-Location }
+          $site = Join-Path $mirror 'krillion.io'
+          if (!(Test-Path (Join-Path $site 'index.html'))) { throw 'Missing game homepage after download.' }
+          Get-ChildItem $site -Recurse -File | ForEach-Object {
+            $clean = $_.Name -replace '(?i)(@dpl=|%3fdpl=|\?dpl=).*$', ''
+            if ($clean -ne $_.Name) {
+              $dest = Join-Path $_.DirectoryName $clean
+              Move-Item -LiteralPath $_.FullName -Destination $dest -Force
+            }
+          }
+          $backgrounds = Join-Path $site 'gen\optimized\v1'
+          $tiers = Join-Path $site 'tiers'
+          New-Item -ItemType Directory -Force $backgrounds,$tiers | Out-Null
+          foreach ($name in 'bg-sky','bg-top','bg-mid','bg-trench') {
+            & $curl -fSL --retry 2 "https://krillion.io/gen/optimized/v1/$name.webp" -o (Join-Path $backgrounds "$name.webp")
+            if ($LASTEXITCODE -ne 0) { Write-Warning "Could not download $name.webp" }
+          }
+          foreach ($name in 'plankton','schooler','schooler-gold','tooclever','rare','rare-gold','deepcut','deepcut-gold','krillion','krillion-gold','miss') {
+            & $curl -fSL --retry 2 "https://krillion.io/tiers/$name.png" -o (Join-Path $tiers "$name.png")
+            if ($LASTEXITCODE -ne 0) { Write-Warning "Could not download $name.png" }
+          }
+          if (!(Test-Path (Join-Path $site '_next\static\chunks'))) { throw 'Missing JavaScript chunks after download.' }
+          & $node apply_mods.js
+          if ($LASTEXITCODE -ne 0) { throw 'Mod patch failed.' }
+          if (!(Test-Path (Join-Path $site 'local-auth.js'))) { throw 'Local auth patch missing.' }
+          '@ | Set-Content dist/Setup.ps1 -Encoding utf8
+          @'
+          Krillion Zen - Windows x64
+          Extract all files. Run Setup.bat once, then Start.bat.
+          Open http://localhost:3030. Close the server with Ctrl+C.
+          Internet is required. Game assets are downloaded locally and are not bundled.
+          The packaged server listens only on 127.0.0.1.
+          Node.js: https://nodejs.org/ (Node 22)
+          GNU Wget and dependencies: https://packages.msys2.org/
+          MSYS2 package build recipes: https://github.com/msys2/MINGW-packages
+          '@ | Set-Content dist/WINDOWS-README.txt -Encoding ascii
+      - name: Verify portable executables
+        shell: pwsh
+        run: |
+          Push-Location dist
+          try {
+            & .\runtime\node.exe -e "require('express'); const db = new (require('sqlite3').Database)(':memory:'); db.close();"
+            if ($LASTEXITCODE -ne 0) { throw 'Bundled Node/SQLite test failed' }
+            & .\tools\wget.exe --version
+            if ($LASTEXITCODE -ne 0) { throw 'Bundled wget test failed' }
+            & .\runtime\node.exe --check server.js
+            if ($LASTEXITCODE -ne 0) { throw 'Server syntax check failed' }
+            $tokens = $null; $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Join-Path (Get-Location) 'Setup.ps1'), [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count) { throw ($errors | Out-String) }
+          } finally { Pop-Location }
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Krillion-Zen-Windows-x64
+          path: dist/
+          retention-days: 14
